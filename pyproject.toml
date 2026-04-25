@@ -1,0 +1,12 @@
+[project]
+name = "deepvio-phase2"
+version = "0.1.0"
+description = "Deep visual-inertial odometry scaffold for synthetic downward-camera MAV data"
+requires-python = ">=3.10,<3.13"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

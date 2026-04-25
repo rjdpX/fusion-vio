@@ -1,0 +1,4 @@
+inherits: configs/vision.yaml
+experiment: vision_1500
+data:
+  root: data/synth_1500

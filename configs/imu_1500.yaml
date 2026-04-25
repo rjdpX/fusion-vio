@@ -1,0 +1,4 @@
+inherits: configs/imu.yaml
+experiment: imu_1500
+data:
+  root: data/synth_1500

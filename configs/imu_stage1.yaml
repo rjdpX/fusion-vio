@@ -1,0 +1,4 @@
+inherits: configs/imu.yaml
+experiment: imu_stage1
+data:
+  root: data/synth_stage1

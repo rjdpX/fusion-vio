@@ -1,0 +1,9 @@
+inherits: configs/fusion_stage15.yaml
+experiment: fusion_stage2lite
+data:
+  root: data/synth_stage2lite
+training:
+  init_checkpoint: outputs/fusion_stage15/best.pt
+  lr: 0.00006
+  epochs: 60
+  early_stop_patience: 14

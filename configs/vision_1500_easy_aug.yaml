@@ -1,0 +1,4 @@
+inherits: configs/vision_1500_easy.yaml
+experiment: vision_1500_easy_aug
+data:
+  augment: true

@@ -1,0 +1,6 @@
+inherits: configs/base.yaml
+experiment: imu
+mode: imu
+training:
+  batch_size: 256
+  lr: 0.0005

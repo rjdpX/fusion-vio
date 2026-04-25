@@ -1,0 +1,11 @@
+inherits: configs/fusion_1500.yaml
+experiment: fusion_1500_aug
+data:
+  augment: true
+training:
+  lr: 0.00015
+  batch_size: 64
+  epochs: 100
+  early_stop_patience: 20
+model:
+  dropout: 0.2

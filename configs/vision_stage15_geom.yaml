@@ -1,0 +1,10 @@
+inherits: configs/vision_stage15.yaml
+experiment: vision_stage15_geom
+training:
+  init_checkpoint:
+  lr: 0.00008
+  batch_size: 48
+  epochs: 90
+  early_stop_patience: 18
+model:
+  dropout: 0.2

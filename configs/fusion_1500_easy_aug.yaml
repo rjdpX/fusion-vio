@@ -1,0 +1,4 @@
+inherits: configs/fusion_1500_easy.yaml
+experiment: fusion_1500_easy_aug
+data:
+  augment: true

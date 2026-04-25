@@ -1,0 +1,12 @@
+inherits: configs/base.yaml
+experiment: fusion
+mode: fusion
+model:
+  pretrained_visual: true
+training:
+  batch_size: 72
+  lr: 0.00025
+loss:
+  trans_weight: 1.0
+  rot_weight: 12.0
+  consistency_weight: 0.08

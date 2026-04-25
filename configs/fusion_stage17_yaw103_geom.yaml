@@ -1,0 +1,10 @@
+inherits: configs/fusion_stage15_geom.yaml
+experiment: fusion_stage17_yaw103_geom
+data:
+  root: data/synth_stage17_yaw103
+training:
+  init_checkpoint: outputs/fusion_stage15_geom/best.pt
+  lr: 0.00005
+  batch_size: 40
+  epochs: 70
+  early_stop_patience: 16

@@ -1,0 +1,9 @@
+inherits: configs/vision_stage1.yaml
+experiment: vision_stage15
+data:
+  root: data/synth_stage15
+training:
+  init_checkpoint: outputs/vision_stage1/best.pt
+  lr: 0.00006
+  epochs: 70
+  early_stop_patience: 16

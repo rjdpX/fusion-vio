@@ -1,0 +1,37 @@
+# Python caches and tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments and local Python installs
+.venv/
+venv/
+env/
+
+# Notebook and editor noise
+.ipynb_checkpoints/
+.DS_Store
+.idea/
+.vscode/
+
+# Local experiment artifacts
+outputs/
+runs/
+tb/
+wandb/
+*.log
+
+# Blender and rendered intermediates
+*.blend1
+*.blend2
+
+# Generated datasets and local assets
+data/
+
+# Keep the directory structure available if needed later
+!data/.gitkeep
+
+# Ignore .codex
+.codex

@@ -1,0 +1,12 @@
+inherits: configs/fusion.yaml
+experiment: fusion_stage1
+data:
+  root: data/synth_stage1
+  augment: true
+training:
+  lr: 0.00015
+  batch_size: 64
+  epochs: 100
+  early_stop_patience: 20
+model:
+  dropout: 0.2
