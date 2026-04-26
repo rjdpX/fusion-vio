@@ -1,0 +1,15 @@
+inherits: configs/fusion_stage15_geom_axisunc.yaml
+experiment: fusion_stage15_geom_axisunc_measure
+training:
+  init_checkpoint: outputs/fusion_stage15_geom_axisunc/best.pt
+  allow_partial_init: true
+  lr: 0.00003
+  epochs: 50
+  early_stop_patience: 12
+loss:
+  visual_planar_aux_weight: 0.08
+  visual_residual_aux_weight: 0.03
+  imu_aux_weight: 0.03
+data:
+  num_workers: 0
+  persistent_workers: false

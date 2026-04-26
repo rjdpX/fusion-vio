@@ -327,6 +327,224 @@ Conclusion:
 - neither small yaw step improved ATE over the Stage 1.5 geometry-aware baseline
 - the remaining weakness is no longer just curriculum size; it is trajectory drift accumulation
 
+### 5.12 Per-axis uncertainty on the Stage 1.5 geometry-aware fusion model
+
+Architecture/training changes:
+
+- uncertainty head changed from `2` outputs to `6` outputs
+- fusion prior weighting changed from grouped translation/rotation precision to axis-wise precision
+- partial checkpoint warm start was added to reuse compatible weights from `fusion_stage15_geom`
+
+Results:
+
+| Experiment | ATE (m) | RTE (m) |
+| --- | ---: | ---: |
+| `fusion_stage15_geom` | `0.170489` | `0.063275` |
+| `fusion_stage15_geom_axisunc` | `0.176479` | `0.058201` |
+
+Conclusion:
+
+- per-axis uncertainty improved RTE noticeably
+- ATE stayed slightly worse than the best baseline
+- this supports the hypothesis that uncertainty structure is more important than further tiny curriculum changes
+
+### 5.13 Filter-backed backend sanity check
+
+A lightweight diagonal Kalman backend was added in evaluation to smooth relative pose predictions using the model's predicted uncertainty.
+
+Results:
+
+| Experiment | Backend | ATE (m) | RTE (m) |
+| --- | --- | ---: | ---: |
+| `fusion_stage15_geom` | `direct` | `0.170489` | `0.063275` |
+| `fusion_stage15_geom` | `kalman` | `0.176030` | `0.058437` |
+| `fusion_stage15_geom_axisunc` | `direct` | `0.176481` | `0.058201` |
+| `fusion_stage15_geom_axisunc` | `kalman` | `0.175981` | `0.056919` |
+
+Conclusion:
+
+- the filter reduces local relative error in both cases
+- the filter alone does not improve the original grouped-uncertainty baseline
+- the filter becomes more useful when paired with per-axis uncertainty
+- this indicates the backend and uncertainty model should be developed together rather than separately
+
+### 5.14 Uncertainty ablation on the per-axis uncertainty model family
+
+Three direct-composition variants were compared on the same Stage 1.5 fusion setup:
+
+| Experiment | Uncertainty use | ATE (m) | RTE (m) |
+| --- | --- | ---: | ---: |
+| `fusion_stage15_geom_axisunc_nounc` | none | `0.178497` | `0.058505` |
+| `fusion_stage15_geom_axisunc_lossonly` | loss only | `0.191750` | `0.055779` |
+| `fusion_stage15_geom_axisunc` | fusion + loss | `0.176481` | `0.058201` |
+
+Conclusion:
+
+- uncertainty in the loss alone sharpens pairwise local prediction but hurts trajectory-level drift badly
+- removing uncertainty entirely is also weaker than the full structured version
+- the best balanced result comes from using uncertainty in both loss and fusion
+
+### 5.15 Short-horizon consistency loss on the per-axis uncertainty model
+
+Implementation:
+
+- each training sample was paired with the next relative-motion pair in the same sequence
+- an additional Smooth L1 penalty was applied to match the change between consecutive predicted relative motions to the change between consecutive ground-truth relative motions
+
+Result:
+
+| Experiment | ATE (m) | RTE (m) |
+| --- | ---: | ---: |
+| `fusion_stage15_geom_axisunc` | `0.176481` | `0.058201` |
+| `fusion_stage15_geom_axisunc_consistency` | `0.187118` | `0.058814` |
+
+Conclusion:
+
+- this specific consistency term did not help
+- it worsened ATE and slightly worsened RTE
+- it should not be kept as the default training objective
+
+### 5.16 Branch-measurement EKF backend
+
+Following the literature review, the next missing component tested was an estimator-coupled backend that uses separate learned branch measurements instead of only smoothing the final fused output.
+
+Implementation:
+
+- IMU branch output used as the prior measurement
+- visual branch output used as the update measurement
+- branch-specific predicted variances used as diagonal covariances
+
+Results:
+
+| Experiment | Backend | ATE (m) | RTE (m) |
+| --- | --- | ---: | ---: |
+| `fusion_stage15_geom` | `direct` | `0.170489` | `0.063275` |
+| `fusion_stage15_geom` | `branch_ekf` | `0.150750` | `0.067524` |
+| `fusion_stage15_geom_axisunc` | `direct` | `0.176481` | `0.058201` |
+| `fusion_stage15_geom_axisunc` | `branch_ekf` | `0.145338` | `0.066456` |
+
+Conclusion:
+
+- this is the first major ATE improvement after the curriculum stabilized
+- the best result so far is now the per-axis uncertainty model with the branch-measurement EKF backend
+- the improvement comes at the cost of somewhat worse pairwise RTE
+- this strongly supports the paper-based diagnosis that estimator-coupled learned measurements were the missing ingredient
+
+### 5.17 Branch-EKF process-noise sweep
+
+The branch-measurement EKF backend was then tuned by sweeping the process-noise scale on the best per-axis uncertainty checkpoint.
+
+| Process-noise scale | ATE (m) | RTE (m) |
+| ---: | ---: | ---: |
+| `0.25` | `0.145336` | `0.066455` |
+| `0.5` | `0.145337` | `0.066457` |
+| `1.0` | `0.145341` | `0.066458` |
+| `2.0` | `0.145340` | `0.066458` |
+| `4.0` | `0.145342` | `0.066460` |
+
+Conclusion:
+
+- the branch-EKF backend is almost insensitive to this scalar process-noise sweep
+- the estimator is already in a stable regime
+- further backend-only tuning of this scalar is unlikely to provide meaningful additional gains
+
+### 5.18 Content-aware branch-EKF check
+
+The next backend refinement used the predicted visual `content` score to inflate visual covariance on low-quality visual frames before the branch-EKF update.
+
+This did not move the metrics in any meaningful way.
+
+| Content scale | ATE (m) | RTE (m) |
+| ---: | ---: | ---: |
+| `0.0` | `0.145334` | `0.066453` |
+| `0.5` | `0.145334` | `0.066453` |
+| `1.0` | `0.145334` | `0.066453` |
+| `2.0` | `0.145334` | `0.066453` |
+| `4.0` | `0.145334` | `0.066453` |
+
+Diagnostic:
+
+- predicted content is saturated on the test set:
+  - `min 0.999990`
+  - `max 0.999992`
+  - `mean 0.999991`
+  - `std 3.4e-7`
+
+Conclusion:
+
+- content-aware covariance inflation is not useful in the current model
+- the limiting factor is the content head, not the backend logic
+- this should be considered infrastructure only, not a validated improvement
+
+### 5.19 Measurement-model branch supervision
+
+The next model-side change explicitly supervised the branch measurements that feed the backend, instead of only supervising the fused output.
+
+Changes:
+
+- exposed `visual_planar_pose = [tx, ty, tz, yaw]`
+- exposed `visual_residual_pose = [roll, pitch]`
+- added auxiliary ground-truth supervision on:
+  - visual planar measurement
+  - visual residual measurement
+  - IMU branch measurement
+
+Auxiliary weights:
+
+- `visual_planar_aux_weight = 0.08`
+- `visual_residual_aux_weight = 0.03`
+- `imu_aux_weight = 0.03`
+
+Results:
+
+| Experiment | Backend | ATE (m) | RTE (m) |
+| --- | --- | ---: | ---: |
+| `fusion_stage15_geom_axisunc` | `direct` | `0.176481` | `0.058201` |
+| `fusion_stage15_geom_axisunc_measure` | `direct` | `0.177579` | `0.059839` |
+| `fusion_stage15_geom_axisunc` | `branch_ekf` | `0.145334` | `0.066453` |
+| `fusion_stage15_geom_axisunc_measure` | `branch_ekf` | `0.146149` | `0.066369` |
+
+Conclusion:
+
+- the direct model got worse
+- the branch-EKF behavior stayed very close to baseline
+- this first branch-supervision weighting is not an improvement over the current best model
+
+### 5.20 Warp-supervised visual measurement
+
+The next measurement-model change used an explicit planar image-warp target derived from the rendered camera geometry instead of only supervising pose components.
+
+Changes:
+
+- computed a normalized warp target per pair from `states.csv` and `intrinsics.json`
+- target parameterization:
+  - image translation
+  - log scale
+  - image-plane yaw
+- added a dedicated visual `warp_head`
+- added warp auxiliary supervision during training
+
+Results:
+
+| Experiment | Backend | ATE (m) | RTE (m) |
+| --- | --- | ---: | ---: |
+| `fusion_stage15_geom_axisunc` | `direct` | `0.176481` | `0.058201` |
+| `fusion_stage15_geom_axisunc_warp` | `direct` | `0.181591` | `0.057086` |
+| `fusion_stage15_geom_axisunc` | `branch_ekf` | `0.145334` | `0.066453` |
+| `fusion_stage15_geom_axisunc_warp` | `branch_ekf` | `0.144530` | `0.066427` |
+
+Conclusion:
+
+- raw direct composition did not improve
+- the backend-coupled result improved on both ATE and RTE
+- this is the new best overall result in the project so far
+
+Current best:
+
+- `fusion_stage15_geom_axisunc_warp` + `branch_ekf`
+- `ATE 0.144530`
+- `RTE 0.066427`
+
 ### 5.7 Stage 2 full jump
 
 Results:
@@ -457,6 +675,12 @@ The strongest conclusions from the project are:
 7. a geometry-aware uncertainty-weighted fusion architecture improves trajectory quality over the previous fusion baseline
 8. translation magnitude is still the most fragile curriculum axis, while yaw-only expansion is much safer
 9. smaller yaw-only steps improve pairwise RTE but do not yet reduce trajectory-level ATE, which points to uncertainty handling and temporal integration as the next bottleneck
+10. per-axis uncertainty improves local relative error further, reinforcing that confidence modeling is a productive direction
+11. a filter-backed backend helps most when the uncertainty model is more expressive; filtering alone is not a universal fix
+12. uncertainty used only in the loss is not enough; uncertainty-aware fusion is necessary for the best ATE/RTE tradeoff
+13. the tested short-horizon second-order consistency loss did not improve drift and should be treated as a negative result
+14. estimator-coupled branch measurement fusion produces the strongest ATE improvement seen so far and is the first change that clearly fixes a large part of the drift
+15. scalar process-noise tuning in the branch-EKF backend has negligible effect, so the remaining gains will need better measurement models or richer backend structure
 
 ## 10. Recommended next experiment
 
@@ -520,6 +744,38 @@ Success criterion:
 
 - lower RTE without hurting ATE
 - less regression under yaw-only distribution shift
+
+Observed first result:
+
+- per-axis uncertainty reduced `RTE` from `0.063275` to `0.058201`
+- `ATE` remained slightly above the best baseline at `0.176479`
+
+Interpretation:
+
+- the uncertainty signal is helping
+- the next likely gain is to pair it with a better temporal integration backend rather than only more curriculum tuning
+
+Observed backend result:
+
+- on `fusion_stage15_geom`, the Kalman backend improved `RTE` but hurt `ATE`
+- on `fusion_stage15_geom_axisunc`, the Kalman backend improved both relative to that model's direct composition
+
+Updated interpretation:
+
+- backend smoothing is useful, but it depends on the quality and structure of the learned uncertainty
+- the next iteration should tune the process/measurement balance on the per-axis uncertainty model rather than applying the backend blindly to older checkpoints
+
+Uncertainty ablation result:
+
+- `loss only` gave the best direct `RTE`, but also the worst `ATE`
+- the current best structured option remains `fusion + loss`
+
+Updated next step:
+
+- keep uncertainty-aware fusion
+- do not keep the current consistency-loss formulation
+- keep the branch-measurement EKF path
+- if improved RTE is still needed, tune or learn the branch covariances/backend parameters rather than reverting to pure direct composition
 
 ### 11.3 Filter-backed fusion sanity check
 

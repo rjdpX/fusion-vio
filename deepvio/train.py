@@ -25,6 +25,24 @@ def clean_state_dict(state_dict: dict) -> dict:
     return state_dict
 
 
+def load_partial_state_dict(model: torch.nn.Module, state_dict: dict) -> tuple[list[str], list[str]]:
+    model_state = model.state_dict()
+    matched = {
+        k: v
+        for k, v in state_dict.items()
+        if k in model_state and model_state[k].shape == v.shape
+    }
+    missing = sorted(set(model_state) - set(matched))
+    skipped = sorted(k for k, v in state_dict.items() if k not in model_state or model_state[k].shape != v.shape)
+    model_state.update(matched)
+    model.load_state_dict(model_state, strict=True)
+    return missing, skipped
+
+
+def pose_from_output(output: torch.Tensor | dict[str, torch.Tensor]) -> torch.Tensor:
+    return output["pose"] if isinstance(output, dict) else output
+
+
 @torch.no_grad()
 def validate(model, loader, criterion, device) -> float:
     model.eval()
@@ -33,7 +51,7 @@ def validate(model, loader, criterion, device) -> float:
     for batch in loader:
         batch = to_device(batch, device)
         pred = model(batch)
-        loss, _ = criterion(pred, batch["target"])
+        loss, _ = criterion(pred, batch["target"], batch.get("warp_target"))
         total += float(loss) * batch["target"].shape[0]
         count += batch["target"].shape[0]
     model.train()
@@ -83,15 +101,33 @@ def main() -> None:
         int(cfg["model"]["hidden_dim"]),
         float(cfg["model"]["dropout"]),
         bool(cfg["model"].get("pretrained_visual", False)),
+        bool(cfg["model"].get("per_axis_uncertainty", False)),
+        bool(cfg["model"].get("predict_uncertainty", True)),
+        bool(cfg["model"].get("use_uncertainty_fusion", True)),
     ).to(device)
     init_ckpt = cfg["training"].get("init_checkpoint")
     if init_ckpt:
         ckpt = torch.load(init_ckpt, map_location="cpu")
-        model.load_state_dict(clean_state_dict(ckpt["model"]), strict=True)
+        state = clean_state_dict(ckpt["model"])
+        if bool(cfg["training"].get("allow_partial_init", False)):
+            missing, skipped = load_partial_state_dict(model, state)
+            print(f"partial init: loaded={len(state) - len(skipped)} skipped={len(skipped)} missing={len(missing)}")
+        else:
+            model.load_state_dict(state, strict=True)
     if bool(cfg["training"].get("compile", False)) and hasattr(torch, "compile"):
         model = torch.compile(model)
 
-    criterion = PoseLoss(float(cfg["loss"]["trans_weight"]), float(cfg["loss"]["rot_weight"]))
+    criterion = PoseLoss(
+        float(cfg["loss"]["trans_weight"]),
+        float(cfg["loss"]["rot_weight"]),
+        bool(cfg["loss"].get("use_uncertainty", True)),
+        float(cfg["loss"].get("visual_planar_aux_weight", 0.0)),
+        float(cfg["loss"].get("visual_residual_aux_weight", 0.0)),
+        float(cfg["loss"].get("visual_warp_aux_weight", 0.0)),
+        float(cfg["loss"].get("imu_aux_weight", 0.0)),
+    )
+    consistency_weight = float(cfg["loss"].get("consistency_weight", 0.0))
+    consistency_loss_fn = torch.nn.SmoothL1Loss(reduction="none")
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=float(cfg["training"]["lr"]),
@@ -111,7 +147,23 @@ def main() -> None:
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=scaler.is_enabled()):
                 pred = model(batch)
-                loss, parts = criterion(pred, batch["target"])
+                loss, parts = criterion(pred, batch["target"], batch.get("warp_target"))
+                if consistency_weight > 0.0 and "next_target" in batch:
+                    next_batch = {
+                        "image0": batch["next_image0"],
+                        "image1": batch["next_image1"],
+                        "imu": batch["next_imu"],
+                    }
+                    next_pred = model(next_batch)
+                    cur_pose = pose_from_output(pred)
+                    nxt_pose = pose_from_output(next_pred)
+                    delta_pred = nxt_pose - cur_pose
+                    delta_gt = batch["next_target"] - batch["target"]
+                    pair_loss = consistency_loss_fn(delta_pred, delta_gt).mean(dim=1)
+                    valid = batch["has_next"].float()
+                    denom = valid.sum().clamp_min(1.0)
+                    consistency = (pair_loss * valid).sum() / denom
+                    loss = loss + consistency_weight * consistency
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg["training"]["grad_clip_norm"]))

@@ -1,0 +1,9 @@
+inherits: configs/fusion_stage15_geom_axisunc.yaml
+experiment: fusion_stage15_geom_axisunc_consistency
+training:
+  init_checkpoint: outputs/fusion_stage15_geom_axisunc/best.pt
+  lr: 0.00003
+  epochs: 40
+  early_stop_patience: 10
+loss:
+  consistency_weight: 0.05

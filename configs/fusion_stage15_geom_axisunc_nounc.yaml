@@ -1,0 +1,12 @@
+inherits: configs/fusion_stage15_geom_axisunc.yaml
+experiment: fusion_stage15_geom_axisunc_nounc
+model:
+  predict_uncertainty: false
+  use_uncertainty_fusion: false
+training:
+  init_checkpoint: outputs/fusion_stage15_geom_axisunc/best.pt
+  lr: 0.00003
+  epochs: 40
+  early_stop_patience: 10
+loss:
+  use_uncertainty: false

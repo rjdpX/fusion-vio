@@ -1,0 +1,11 @@
+inherits: configs/fusion_stage15_geom.yaml
+experiment: fusion_stage15_geom_axisunc
+model:
+  per_axis_uncertainty: true
+training:
+  init_checkpoint: outputs/fusion_stage15_geom/best.pt
+  allow_partial_init: true
+  lr: 0.00005
+  batch_size: 40
+  epochs: 70
+  early_stop_patience: 16

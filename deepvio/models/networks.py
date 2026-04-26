@@ -46,7 +46,7 @@ class CorrelationBlock(nn.Module):
 
 
 class VisualEncoder(nn.Module):
-    def __init__(self, hidden_dim: int, dropout: float, pretrained: bool = False):
+    def __init__(self, hidden_dim: int, dropout: float, pretrained: bool = False, per_axis_uncertainty: bool = False):
         super().__init__()
         weights = ResNet34_Weights.DEFAULT if pretrained else None
         backbone = resnet34(weights=weights)
@@ -56,7 +56,9 @@ class VisualEncoder(nn.Module):
         self.proj = nn.Linear(512 * 2 + hidden_dim, hidden_dim)
         self.planar_head = PoseHead(hidden_dim, hidden_dim, 4, dropout)
         self.residual_head = PoseHead(hidden_dim, hidden_dim, 2, dropout)
-        self.uncertainty_head = PoseHead(hidden_dim, hidden_dim, 2, dropout)
+        self.warp_head = PoseHead(hidden_dim, hidden_dim, 4, dropout)
+        self.per_axis_uncertainty = per_axis_uncertainty
+        self.uncertainty_head = PoseHead(hidden_dim, hidden_dim, 6 if per_axis_uncertainty else 2, dropout)
         self.content_head = PoseHead(hidden_dim, hidden_dim, 1, dropout)
 
     def forward(self, image0: torch.Tensor, image1: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -82,11 +84,21 @@ class VisualEncoder(nn.Module):
         )
         logvar = self.uncertainty_head(feat).clamp(-4.0, 3.0)
         content = torch.sigmoid(self.content_head(feat))
-        return {"feature": feat, "pose": pose, "logvar": logvar, "content": content}
+        planar_pose = torch.cat([planar[:, 0:1], planar[:, 1:2], planar[:, 2:3], planar[:, 3:4]], dim=1)
+        warp = self.warp_head(feat)
+        return {
+            "feature": feat,
+            "pose": pose,
+            "planar_pose": planar_pose,
+            "residual_pose": roll_pitch,
+            "warp": warp,
+            "logvar": logvar,
+            "content": content,
+        }
 
 
 class IMUEncoder(nn.Module):
-    def __init__(self, hidden_dim: int, dropout: float):
+    def __init__(self, hidden_dim: int, dropout: float, per_axis_uncertainty: bool = False):
         super().__init__()
         self.input = nn.Linear(6, hidden_dim)
         self.rnn = nn.LSTM(
@@ -104,7 +116,7 @@ class IMUEncoder(nn.Module):
         )
         self.out = nn.Linear(hidden_dim * 2, hidden_dim)
         self.pose_head = PoseHead(hidden_dim, hidden_dim, 6, dropout)
-        self.uncertainty_head = PoseHead(hidden_dim, hidden_dim, 2, dropout)
+        self.uncertainty_head = PoseHead(hidden_dim, hidden_dim, 6 if per_axis_uncertainty else 2, dropout)
         self.bias_head = PoseHead(hidden_dim, hidden_dim, 6, dropout)
 
     def forward(self, imu: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -120,40 +132,73 @@ class IMUEncoder(nn.Module):
 
 
 class VisionOnlyNet(nn.Module):
-    def __init__(self, hidden_dim: int = 256, dropout: float = 0.15, pretrained_visual: bool = False):
+    def __init__(
+        self,
+        hidden_dim: int = 256,
+        dropout: float = 0.15,
+        pretrained_visual: bool = False,
+        per_axis_uncertainty: bool = False,
+        predict_uncertainty: bool = True,
+    ):
         super().__init__()
-        self.visual = VisualEncoder(hidden_dim, dropout, pretrained_visual)
+        self.visual = VisualEncoder(hidden_dim, dropout, pretrained_visual, per_axis_uncertainty)
+        self.predict_uncertainty = predict_uncertainty
 
     def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         out = self.visual(batch["image0"], batch["image1"])
-        return {"pose": out["pose"], "logvar": out["logvar"], "content": out["content"]}
+        result = {"pose": out["pose"], "content": out["content"]}
+        if self.predict_uncertainty:
+            result["logvar"] = out["logvar"]
+        return result
 
 
 class IMUOnlyNet(nn.Module):
-    def __init__(self, hidden_dim: int = 256, dropout: float = 0.15):
+    def __init__(
+        self,
+        hidden_dim: int = 256,
+        dropout: float = 0.15,
+        per_axis_uncertainty: bool = False,
+        predict_uncertainty: bool = True,
+    ):
         super().__init__()
-        self.imu = IMUEncoder(hidden_dim, dropout)
+        self.imu = IMUEncoder(hidden_dim, dropout, per_axis_uncertainty)
+        self.predict_uncertainty = predict_uncertainty
 
     def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         out = self.imu(batch["imu"])
         pose = out["pose"] + out["bias"]
-        return {"pose": pose, "logvar": out["logvar"], "bias": out["bias"]}
+        result = {"pose": pose, "bias": out["bias"]}
+        if self.predict_uncertainty:
+            result["logvar"] = out["logvar"]
+        return result
 
 
 class FusionNet(nn.Module):
-    def __init__(self, hidden_dim: int = 256, dropout: float = 0.15, pretrained_visual: bool = False):
+    def __init__(
+        self,
+        hidden_dim: int = 256,
+        dropout: float = 0.15,
+        pretrained_visual: bool = False,
+        per_axis_uncertainty: bool = False,
+        predict_uncertainty: bool = True,
+        use_uncertainty_fusion: bool = True,
+    ):
         super().__init__()
-        self.visual = VisualEncoder(hidden_dim, dropout, pretrained_visual)
-        self.imu = IMUEncoder(hidden_dim, dropout)
+        self.visual = VisualEncoder(hidden_dim, dropout, pretrained_visual, per_axis_uncertainty)
+        self.imu = IMUEncoder(hidden_dim, dropout, per_axis_uncertainty)
+        self.per_axis_uncertainty = per_axis_uncertainty
+        self.predict_uncertainty = predict_uncertainty
+        self.use_uncertainty_fusion = use_uncertainty_fusion and predict_uncertainty
         self.cross_attn = nn.MultiheadAttention(hidden_dim, num_heads=8, dropout=dropout, batch_first=True)
+        aux_dim = 12 if per_axis_uncertainty else 4
         self.feature_gate = nn.Sequential(
-            nn.Linear(hidden_dim * 2 + 4, hidden_dim),
+            nn.Linear(hidden_dim * 2 + aux_dim, hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.Sigmoid(),
         )
         self.residual_head = PoseHead(hidden_dim, hidden_dim, 6, dropout)
-        self.uncertainty_head = PoseHead(hidden_dim, hidden_dim, 2, dropout)
+        self.uncertainty_head = PoseHead(hidden_dim, hidden_dim, 6 if per_axis_uncertainty else 2, dropout)
 
     def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         v = self.visual(batch["image0"], batch["image1"])
@@ -163,33 +208,59 @@ class FusionNet(nn.Module):
         fused_tokens, _ = self.cross_attn(tokens, tokens, tokens, need_weights=False)
         v2, i2 = fused_tokens[:, 0], fused_tokens[:, 1]
 
-        aux = torch.cat([v["logvar"], i["logvar"]], dim=1)
+        aux = torch.cat([v["logvar"], i["logvar"]], dim=1) if self.use_uncertainty_fusion else torch.zeros(
+            v["feature"].shape[0],
+            12 if self.per_axis_uncertainty else 4,
+            device=v["feature"].device,
+            dtype=v["feature"].dtype,
+        )
         gate = self.feature_gate(torch.cat([v2, i2, aux], dim=1))
         z = gate * v2 + (1.0 - gate) * i2
 
-        vis_prec = torch.exp(-v["logvar"])
-        imu_prec = torch.exp(-i["logvar"])
-        trans_prior = (
-            vis_prec[:, 0:1] * v["pose"][:, :3] + imu_prec[:, 0:1] * (i["pose"][:, :3] + i["bias"][:, :3])
-        ) / (vis_prec[:, 0:1] + imu_prec[:, 0:1] + 1e-6)
-        rot_prior = (
-            vis_prec[:, 1:2] * v["pose"][:, 3:] + imu_prec[:, 1:2] * (i["pose"][:, 3:] + i["bias"][:, 3:])
-        ) / (vis_prec[:, 1:2] + imu_prec[:, 1:2] + 1e-6)
-        prior_pose = torch.cat([trans_prior, rot_prior], dim=1)
+        imu_pose = i["pose"] + i["bias"]
+        if self.use_uncertainty_fusion:
+            vis_prec = torch.exp(-v["logvar"])
+            imu_prec = torch.exp(-i["logvar"])
+        else:
+            vis_prec = torch.ones_like(v["pose"])
+            imu_prec = torch.ones_like(imu_pose)
+
+        if self.per_axis_uncertainty and self.use_uncertainty_fusion:
+            prior_pose = (vis_prec * v["pose"] + imu_prec * imu_pose) / (vis_prec + imu_prec + 1e-6)
+        else:
+            if self.use_uncertainty_fusion:
+                trans_prior = (
+                    vis_prec[:, 0:1] * v["pose"][:, :3] + imu_prec[:, 0:1] * imu_pose[:, :3]
+                ) / (vis_prec[:, 0:1] + imu_prec[:, 0:1] + 1e-6)
+                rot_prior = (
+                    vis_prec[:, 1:2] * v["pose"][:, 3:] + imu_prec[:, 1:2] * imu_pose[:, 3:]
+                ) / (vis_prec[:, 1:2] + imu_prec[:, 1:2] + 1e-6)
+                prior_pose = torch.cat([trans_prior, rot_prior], dim=1)
+            else:
+                prior_pose = 0.5 * (v["pose"] + imu_pose)
 
         residual = 0.5 * self.residual_head(z)
         pose = prior_pose + residual
-        logvar = (
-            -torch.log(vis_prec + imu_prec + 1e-6) + self.uncertainty_head(z).clamp(-1.0, 1.0)
-        ).clamp(-4.0, 3.0)
+        logvar = None
+        if self.predict_uncertainty:
+            logvar = (
+                -torch.log(vis_prec + imu_prec + 1e-6) + self.uncertainty_head(z).clamp(-1.0, 1.0)
+            ).clamp(-4.0, 3.0)
 
-        return {
+        result = {
             "pose": pose,
-            "logvar": logvar,
             "visual_pose": v["pose"],
-            "imu_pose": i["pose"] + i["bias"],
+            "visual_planar_pose": v["planar_pose"],
+            "visual_residual_pose": v["residual_pose"],
+            "visual_warp": v["warp"],
+            "visual_logvar": v["logvar"],
+            "imu_pose": imu_pose,
+            "imu_logvar": i["logvar"],
             "content": v["content"],
         }
+        if logvar is not None:
+            result["logvar"] = logvar
+        return result
 
 
 def build_model(
@@ -197,11 +268,21 @@ def build_model(
     hidden_dim: int,
     dropout: float,
     pretrained_visual: bool = False,
+    per_axis_uncertainty: bool = False,
+    predict_uncertainty: bool = True,
+    use_uncertainty_fusion: bool = True,
 ) -> nn.Module:
     if mode == "vision":
-        return VisionOnlyNet(hidden_dim, dropout, pretrained_visual)
+        return VisionOnlyNet(hidden_dim, dropout, pretrained_visual, per_axis_uncertainty, predict_uncertainty)
     if mode == "imu":
-        return IMUOnlyNet(hidden_dim, dropout)
+        return IMUOnlyNet(hidden_dim, dropout, per_axis_uncertainty, predict_uncertainty)
     if mode == "fusion":
-        return FusionNet(hidden_dim, dropout, pretrained_visual)
+        return FusionNet(
+            hidden_dim,
+            dropout,
+            pretrained_visual,
+            per_axis_uncertainty,
+            predict_uncertainty,
+            use_uncertainty_fusion,
+        )
     raise ValueError(f"Unknown mode: {mode}")
