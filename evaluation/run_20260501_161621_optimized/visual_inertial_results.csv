@@ -1,0 +1,6 @@
+scene,dr_ate_rmse,opt_ate_rmse,improvement_pct
+scene_009_sid,1.626832,1.772397,-8.9
+scene_010_picasso,1.956132,1.813746,7.3
+scene_019_sid,1.796378,1.864492,-3.8
+scene_020_picasso,2.390324,1.763535,26.2
+OVERALL,1.942416,1.803543,7.1

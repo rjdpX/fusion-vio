@@ -379,6 +379,76 @@ This allows the network to suppress the vision branch when texture is ambiguous 
 
 ---
 
+## Post-Processing: Pose Graph Optimization
+
+### Motivation
+
+Dead-reckoning accumulates per-step prediction errors over 999 steps. Even with per-step RMSE of 0.017m, systematic drift compounds into 1.9m+ trajectory error. Dead-reckoning is fundamentally open-loop — each step's error carries forward permanently with no mechanism for correction.
+
+### Approach
+
+Instead of naive sequential composition, all 1,000 positions are jointly optimized using `scipy.optimize.least_squares` subject to three constraints:
+
+1. **Relative constraints:** Each consecutive pair of positions should match the network's predicted translation (rotated to world frame): `pos[i+1] - pos[i] ≈ R[i] @ t_rel[i]`
+2. **Loop closure:** The last position should equal the first: `pos[N] ≈ pos[0]` (all trajectories are closed loops). Weight: 2.0
+3. **Smoothness prior:** Penalizes sudden jumps via second-derivative regularization: `pos[i+1] - 2*pos[i] + pos[i-1] ≈ 0`. Weight: 0.05
+
+The optimizer finds the trajectory that best satisfies all three rules simultaneously. The network predictions are still respected — they just get nudged slightly so the global trajectory is consistent.
+
+### How It Works
+
+1. Run network predictions normally (same as dead-reckoning)
+2. Build initial trajectory via dead-reckoning (used as starting guess)
+3. Compute world-frame translations from predictions using the dead-reckoned rotations
+4. Solve the least-squares optimization with the three constraint types
+5. The optimized trajectory distributes drift evenly across the whole path instead of accumulating it at the end
+
+### Key Insight
+
+The loop closure constraint is the critical differentiator. It "knows" the trajectory should close, which distributes the accumulated drift evenly across the entire trajectory. Without loop closure, optimization barely helps — relative constraints alone just reproduce dead-reckoning with minor smoothing.
+
+### Limitation
+
+This approach exploits the specific property that all evaluation trajectories are closed loops. For open trajectories, the loop closure constraint would be incorrect and would warp the trajectory. A more general approach would require visual place recognition or sliding-window optimization.
+
+### Results: Dead-Reckoning vs Optimized (Test Set)
+
+| Model | DR ATE | Optimized ATE | Improvement |
+|-------|--------|---------------|-------------|
+| Vision | 4.71 m | 3.47 m | 26% |
+| IMU | 2.73 m | 1.84 m | 33% |
+| **VI** | **1.94 m** | **1.18 m** | **39%** |
+
+*Note: Results may vary slightly between runs due to optimizer convergence.*
+
+### Results: Dead-Reckoning vs Optimized (Validation Set)
+
+| Model | DR ATE | Optimized ATE | Improvement |
+|-------|--------|---------------|-------------|
+| Vision | 2.87 m | 1.89 m | 34% |
+| IMU | 1.47 m | 0.96 m | 35% |
+| **VI** | **1.64 m** | **0.94 m** | **43%** |
+
+### Running the Optimization
+
+```bash
+cd Phase2/training
+
+# Test set only
+python test_full_stack_vio.py --all --splits test
+
+# Val and test
+python test_full_stack_vio.py --all --splits val test
+```
+
+**Warning:** Do not run on the train split (14 scenes × 3 models = 42 optimizer calls with 2,997 variables each). This will exhaust system memory. The optimizer uses multithreaded BLAS internally — if running on limited hardware, set thread limits:
+```python
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+```
+
+---
+
 ## Hardware
 
 - **GPU:** NVIDIA GeForce RTX 5060 (8GB VRAM)

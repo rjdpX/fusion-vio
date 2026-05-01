@@ -1,0 +1,4 @@
+scene,dr_ate_rmse,opt_ate_rmse,improvement_pct
+scene_008_halfmoon,1.311225,0.527010,59.8
+scene_018_halfmoon,1.965126,0.685761,65.1
+OVERALL,1.638176,0.606386,63.0

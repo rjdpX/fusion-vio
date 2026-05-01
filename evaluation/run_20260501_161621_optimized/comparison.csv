@@ -1,0 +1,10 @@
+mode,split,dr_ate_rmse,opt_ate_rmse,improvement_pct
+imu,test,2.734194,2.060070,24.7
+imu,train,1.244636,0.769666,38.2
+imu,val,1.471960,0.541850,63.2
+vision,test,4.708977,3.444974,26.8
+vision,train,2.930713,2.115848,27.8
+vision,val,2.868180,2.430619,15.3
+visual_inertial,test,1.942416,1.803543,7.1
+visual_inertial,train,0.579588,0.408343,29.5
+visual_inertial,val,1.638176,0.606386,63.0
