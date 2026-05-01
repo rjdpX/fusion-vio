@@ -58,9 +58,8 @@ def save_combined_csv(output_path, all_rows):
         print(f"  WARNING: no rows to save for {output_path}")
         return
 
-    fieldnames = ["scene", "img1", "img2", "t1", "t2",
-                  "imu_start_idx", "imu_end_idx",
-                  "tx", "ty", "tz", "qx", "qy", "qz", "qw"]
+    # Build fieldnames dynamically from the data (handles gyro_q* columns)
+    fieldnames = list(all_rows[0].keys())
 
     with open(output_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)

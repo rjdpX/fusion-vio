@@ -1,0 +1,10 @@
+mode,split,ate_rmse
+imu,test,2.734194
+imu,train,1.244636
+imu,val,1.471960
+vision,test,4.708977
+vision,train,2.930713
+vision,val,2.868180
+visual_inertial,test,1.942416
+visual_inertial,train,0.579588
+visual_inertial,val,1.638176

@@ -1,15 +1,14 @@
 """
-dataloaders.py
---------------
-Three PyTorch Datasets for Phase 2.
-- IMU normalization (channel-wise mean/std from training set)
-- Translation label normalization (mean/std from training set)
-- Preloaded GPU variants for fast training
+dataloaders.py — Precomputed rotation version
+----------------------------------------------
+Key change: IMU and VI datasets now return the precomputed gyro quaternion
+as a separate tensor. The network uses it as input (not prediction target).
 
-Translation normalization: the raw labels are tiny (mean ~0.025m, tz ~0.0001m).
-Without normalization, the network struggles to predict these small values
-accurately, especially tz which is 10x smaller than tx/ty. Normalizing makes
-all three components similar scale, so the network can learn each equally well.
+Label format:
+  Vision:  7D [tx, ty, tz, qx, qy, qz, qw] — network predicts all 7
+  IMU:     3D [tx, ty, tz] — network predicts translation only
+  VI:      3D [tx, ty, tz] — network predicts translation only
+           + gyro_quat (4D) as additional input to the network
 """
 
 import os
@@ -23,7 +22,7 @@ import torchvision.transforms as T
 PROJECT_ROOT = "/home/yami/Downloads/Group9_p4"
 DATASETS_DIR = os.path.join(PROJECT_ROOT, "Code", "Phase2", "datasets")
 
-IMU_SEQ_LEN = 10
+IMU_SEQ_LEN = 20
 
 
 def load_split_csv(split_name):
@@ -49,10 +48,6 @@ def load_scene_imu(scene_name):
     return np.array(imu_data, dtype=np.float32)
 
 
-# ============================================================
-# IMU normalization stats
-# ============================================================
-
 def compute_imu_stats():
     stats_cache = os.path.join(DATASETS_DIR, "imu_stats.npz")
     if os.path.exists(stats_cache):
@@ -71,110 +66,62 @@ def compute_imu_stats():
 
     all_imu = []
     for scene in sorted(train_scenes):
-        imu = load_scene_imu(scene)
-        all_imu.append(imu)
+        all_imu.append(load_scene_imu(scene))
 
     all_imu = np.concatenate(all_imu, axis=0)
     mean = all_imu.mean(axis=0)
-    std = all_imu.std(axis=0)
-    std = np.maximum(std, 1e-6)
-
+    std = np.maximum(all_imu.std(axis=0), 1e-6)
     np.savez(stats_cache, mean=mean, std=std)
     print(f"  IMU stats: {len(all_imu)} samples, {len(train_scenes)} scenes")
-    print(f"  Mean: {mean}")
-    print(f"  Std:  {std}")
     return mean, std
 
 
-# ============================================================
-# Translation label normalization stats
-# ============================================================
-
-def compute_trans_stats():
-    """
-    Compute mean and std of tx, ty, tz from training labels.
-    This is CRITICAL because tz is 10x smaller than tx/ty.
-    Without normalization the network can't learn tz accurately.
-    """
-    stats_cache = os.path.join(DATASETS_DIR, "trans_stats.npz")
-    if os.path.exists(stats_cache):
-        data = np.load(stats_cache)
-        return data["mean"], data["std"]
-
-    train_csv = os.path.join(DATASETS_DIR, "train_samples.csv")
-    if not os.path.exists(train_csv):
-        return np.zeros(3, dtype=np.float32), np.ones(3, dtype=np.float32)
-
-    rows = load_split_csv("train")
-    trans = np.array([[float(r["tx"]), float(r["ty"]), float(r["tz"])] for r in rows],
-                     dtype=np.float32)
-
-    mean = trans.mean(axis=0)
-    std = trans.std(axis=0)
-    std = np.maximum(std, 1e-8)
-
-    np.savez(stats_cache, mean=mean, std=std)
-    print(f"  Translation stats from {len(rows)} training samples")
-    print(f"  Mean: {mean}")
-    print(f"  Std:  {std}")
-    return mean, std
-
-
-# Compute stats at import time
 IMU_MEAN, IMU_STD = compute_imu_stats()
-TRANS_MEAN, TRANS_STD = compute_trans_stats()
 
 
 def get_imu_segment(imu_array, start_idx, end_idx, seq_len=IMU_SEQ_LEN):
-    start_idx = int(start_idx)
-    end_idx = int(end_idx)
+    start_idx, end_idx = int(start_idx), int(end_idx)
     segment = imu_array[start_idx:end_idx + 1]
-
     n = len(segment)
-    if n == seq_len:
-        pass
-    elif n > seq_len:
-        indices = np.linspace(0, n - 1, seq_len, dtype=int)
-        segment = segment[indices]
-    else:
-        pad = np.tile(segment[-1:], (seq_len - n, 1))
-        segment = np.concatenate([segment, pad], axis=0)
-
-    segment = (segment - IMU_MEAN) / IMU_STD
-    return segment
+    if n == 0:
+        segment = np.zeros((seq_len, 6), dtype=np.float32)
+    elif n != seq_len:
+        old_t = np.linspace(0, 1, n)
+        new_t = np.linspace(0, 1, seq_len)
+        segment = np.array([np.interp(new_t, old_t, segment[:, ch])
+                           for ch in range(6)]).T.astype(np.float32)
+    return ((segment - IMU_MEAN) / IMU_STD).astype(np.float32)
 
 
-def get_label(row):
-    """
-    Returns normalized label:
-      translation: (tx - mean) / std  (3 values)
-      rotation: raw quaternion (4 values)
-    """
-    tx = float(row["tx"])
-    ty = float(row["ty"])
-    tz = float(row["tz"])
-
-    # Normalize translation
-    t_norm = (np.array([tx, ty, tz], dtype=np.float32) - TRANS_MEAN) / TRANS_STD
-
-    # Keep quaternion raw (already unit norm, handled by geodesic loss)
-    qx = float(row["qx"])
-    qy = float(row["qy"])
-    qz = float(row["qz"])
-    qw = float(row["qw"])
-
-    return np.concatenate([t_norm, [qx, qy, qz, qw]]).astype(np.float32)
+def get_vision_label(row):
+    """Full 7D label for vision-only (predicts both translation and rotation)."""
+    return np.array([
+        float(row["tx"]), float(row["ty"]), float(row["tz"]),
+        float(row["qx"]), float(row["qy"]), float(row["qz"]), float(row["qw"]),
+    ], dtype=np.float32)
 
 
-def unnormalize_translation(t_pred_normalized):
-    """
-    Convert normalized translation predictions back to meters.
-    Call this in test.py before dead-reckoning.
+def get_translation_label(row):
+    """3D label for IMU/VI (predicts translation only)."""
+    return np.array([
+        float(row["tx"]), float(row["ty"]), float(row["tz"]),
+    ], dtype=np.float32)
 
-    t_pred_normalized: (N, 3) numpy array
-    Returns: (N, 3) in original scale
-    """
-    return t_pred_normalized * TRANS_STD + TRANS_MEAN
+
+def get_gyro_quat(row):
+    """Precomputed rotation from gyro integration."""
+    return np.array([
+        float(row["gyro_qx"]), float(row["gyro_qy"]),
+        float(row["gyro_qz"]), float(row["gyro_qw"]),
+    ], dtype=np.float32)
+
+
+def get_gt_quat(row):
+    """Ground truth rotation (for comparison/evaluation only)."""
+    return np.array([
+        float(row["qx"]), float(row["qy"]),
+        float(row["qz"]), float(row["qw"]),
+    ], dtype=np.float32)
 
 
 DEFAULT_IMG_TRANSFORM = T.Compose([
@@ -189,6 +136,7 @@ DEFAULT_IMG_TRANSFORM = T.Compose([
 # ============================================================
 
 class VisionOnlyDataset(Dataset):
+    """Vision: predicts full 7D. No change from before."""
     def __init__(self, split="train", transform=None):
         self.samples = load_split_csv(split)
         self.transform = transform or DEFAULT_IMG_TRANSFORM
@@ -198,18 +146,16 @@ class VisionOnlyDataset(Dataset):
 
     def __getitem__(self, idx):
         row = self.samples[idx]
-        scene = row["scene"]
-        img_dir = os.path.join(DATASETS_DIR, scene, "images")
-        img1 = Image.open(os.path.join(img_dir, row["img1"])).convert("L")
-        img2 = Image.open(os.path.join(img_dir, row["img2"])).convert("L")
-        img1 = self.transform(img1)
-        img2 = self.transform(img2)
+        img_dir = os.path.join(DATASETS_DIR, row["scene"], "images")
+        img1 = self.transform(Image.open(os.path.join(img_dir, row["img1"])).convert("L"))
+        img2 = self.transform(Image.open(os.path.join(img_dir, row["img2"])).convert("L"))
         img_pair = torch.cat([img1, img2], dim=0)
-        label = torch.tensor(get_label(row), dtype=torch.float32)
+        label = torch.tensor(get_vision_label(row), dtype=torch.float32)
         return img_pair, label
 
 
 class IMUOnlyDataset(Dataset):
+    """IMU: predicts 3D translation. Also returns gyro_quat and gt_quat."""
     def __init__(self, split="train", seq_len=IMU_SEQ_LEN):
         self.samples = load_split_csv(split)
         self.seq_len = seq_len
@@ -225,14 +171,17 @@ class IMUOnlyDataset(Dataset):
 
     def __getitem__(self, idx):
         row = self.samples[idx]
-        imu_array = self._get_imu(row["scene"])
-        segment = get_imu_segment(imu_array, row["imu_start_idx"], row["imu_end_idx"], self.seq_len)
+        imu = self._get_imu(row["scene"])
+        segment = get_imu_segment(imu, row["imu_start_idx"], row["imu_end_idx"], self.seq_len)
         imu_tensor = torch.tensor(segment, dtype=torch.float32)
-        label = torch.tensor(get_label(row), dtype=torch.float32)
-        return imu_tensor, label
+        label = torch.tensor(get_translation_label(row), dtype=torch.float32)
+        gyro_q = torch.tensor(get_gyro_quat(row), dtype=torch.float32)
+        gt_q = torch.tensor(get_gt_quat(row), dtype=torch.float32)
+        return imu_tensor, label, gyro_q, gt_q
 
 
 class VisualInertialDataset(Dataset):
+    """VI: predicts 3D translation. Returns gyro_quat as network input."""
     def __init__(self, split="train", transform=None, seq_len=IMU_SEQ_LEN):
         self.samples = load_split_csv(split)
         self.transform = transform or DEFAULT_IMG_TRANSFORM
@@ -249,20 +198,19 @@ class VisualInertialDataset(Dataset):
 
     def __getitem__(self, idx):
         row = self.samples[idx]
-        scene = row["scene"]
-        img_dir = os.path.join(DATASETS_DIR, scene, "images")
-        img1 = Image.open(os.path.join(img_dir, row["img1"])).convert("L")
-        img2 = Image.open(os.path.join(img_dir, row["img2"])).convert("L")
-        img1 = self.transform(img1)
-        img2 = self.transform(img2)
+        img_dir = os.path.join(DATASETS_DIR, row["scene"], "images")
+        img1 = self.transform(Image.open(os.path.join(img_dir, row["img1"])).convert("L"))
+        img2 = self.transform(Image.open(os.path.join(img_dir, row["img2"])).convert("L"))
         img_pair = torch.cat([img1, img2], dim=0)
 
-        imu_array = self._get_imu(scene)
-        segment = get_imu_segment(imu_array, row["imu_start_idx"], row["imu_end_idx"], self.seq_len)
+        imu = self._get_imu(row["scene"])
+        segment = get_imu_segment(imu, row["imu_start_idx"], row["imu_end_idx"], self.seq_len)
         imu_tensor = torch.tensor(segment, dtype=torch.float32)
 
-        label = torch.tensor(get_label(row), dtype=torch.float32)
-        return img_pair, imu_tensor, label
+        label = torch.tensor(get_translation_label(row), dtype=torch.float32)
+        gyro_q = torch.tensor(get_gyro_quat(row), dtype=torch.float32)
+        gt_q = torch.tensor(get_gt_quat(row), dtype=torch.float32)
+        return img_pair, imu_tensor, label, gyro_q, gt_q
 
 
 # ============================================================
@@ -273,19 +221,19 @@ class VisionOnlyPreloaded(Dataset):
     def __init__(self, split="train", device="cuda"):
         self.samples = load_split_csv(split)
         transform = DEFAULT_IMG_TRANSFORM
-        print(f"  Preloading {len(self.samples)} image pairs to {device}...")
+        print(f"  Preloading {len(self.samples)} vision pairs to {device}...")
         pairs, labels = [], []
         for i, row in enumerate(self.samples):
             img_dir = os.path.join(DATASETS_DIR, row["scene"], "images")
             img1 = transform(Image.open(os.path.join(img_dir, row["img1"])).convert("L"))
             img2 = transform(Image.open(os.path.join(img_dir, row["img2"])).convert("L"))
             pairs.append(torch.cat([img1, img2], dim=0))
-            labels.append(torch.tensor(get_label(row), dtype=torch.float32))
+            labels.append(torch.tensor(get_vision_label(row), dtype=torch.float32))
             if (i + 1) % 3000 == 0:
                 print(f"    {i+1}/{len(self.samples)}")
         self.img_pairs = torch.stack(pairs).to(device)
         self.labels = torch.stack(labels).to(device)
-        print(f"  Done. {self.img_pairs.nbytes / 1e6:.0f}MB on {device}")
+        print(f"  Done. {self.img_pairs.nbytes / 1e6:.0f}MB")
 
     def __len__(self):
         return len(self.samples)
@@ -299,23 +247,27 @@ class IMUOnlyPreloaded(Dataset):
         self.samples = load_split_csv(split)
         imu_cache = {}
         print(f"  Preloading {len(self.samples)} IMU segments to {device}...")
-        segments, labels = [], []
+        segments, labels, gyro_qs, gt_qs = [], [], [], []
         for row in self.samples:
             scene = row["scene"]
             if scene not in imu_cache:
                 imu_cache[scene] = load_scene_imu(scene)
             seg = get_imu_segment(imu_cache[scene], row["imu_start_idx"], row["imu_end_idx"], seq_len)
             segments.append(torch.tensor(seg, dtype=torch.float32))
-            labels.append(torch.tensor(get_label(row), dtype=torch.float32))
+            labels.append(torch.tensor(get_translation_label(row), dtype=torch.float32))
+            gyro_qs.append(torch.tensor(get_gyro_quat(row), dtype=torch.float32))
+            gt_qs.append(torch.tensor(get_gt_quat(row), dtype=torch.float32))
         self.imu_segs = torch.stack(segments).to(device)
         self.labels = torch.stack(labels).to(device)
-        print(f"  Done. {self.imu_segs.nbytes / 1e6:.1f}MB on {device}")
+        self.gyro_qs = torch.stack(gyro_qs).to(device)
+        self.gt_qs = torch.stack(gt_qs).to(device)
+        print(f"  Done. {self.imu_segs.nbytes / 1e6:.1f}MB")
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, idx):
-        return self.imu_segs[idx], self.labels[idx]
+        return self.imu_segs[idx], self.labels[idx], self.gyro_qs[idx], self.gt_qs[idx]
 
 
 class VisualInertialPreloaded(Dataset):
@@ -324,7 +276,7 @@ class VisualInertialPreloaded(Dataset):
         transform = DEFAULT_IMG_TRANSFORM
         imu_cache = {}
         print(f"  Preloading {len(self.samples)} VI pairs to {device}...")
-        pairs, segments, labels = [], [], []
+        pairs, segments, labels, gyro_qs, gt_qs = [], [], [], [], []
         for i, row in enumerate(self.samples):
             img_dir = os.path.join(DATASETS_DIR, row["scene"], "images")
             img1 = transform(Image.open(os.path.join(img_dir, row["img1"])).convert("L"))
@@ -335,39 +287,48 @@ class VisualInertialPreloaded(Dataset):
                 imu_cache[scene] = load_scene_imu(scene)
             seg = get_imu_segment(imu_cache[scene], row["imu_start_idx"], row["imu_end_idx"], seq_len)
             segments.append(torch.tensor(seg, dtype=torch.float32))
-            labels.append(torch.tensor(get_label(row), dtype=torch.float32))
+            labels.append(torch.tensor(get_translation_label(row), dtype=torch.float32))
+            gyro_qs.append(torch.tensor(get_gyro_quat(row), dtype=torch.float32))
+            gt_qs.append(torch.tensor(get_gt_quat(row), dtype=torch.float32))
             if (i + 1) % 3000 == 0:
                 print(f"    {i+1}/{len(self.samples)}")
         self.img_pairs = torch.stack(pairs).to(device)
         self.imu_segs = torch.stack(segments).to(device)
         self.labels = torch.stack(labels).to(device)
-        print(f"  Done. {(self.img_pairs.nbytes + self.imu_segs.nbytes) / 1e6:.0f}MB on {device}")
+        self.gyro_qs = torch.stack(gyro_qs).to(device)
+        self.gt_qs = torch.stack(gt_qs).to(device)
+        print(f"  Done. {(self.img_pairs.nbytes + self.imu_segs.nbytes) / 1e6:.0f}MB")
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, idx):
-        return self.img_pairs[idx], self.imu_segs[idx], self.labels[idx]
+        return (self.img_pairs[idx], self.imu_segs[idx],
+                self.labels[idx], self.gyro_qs[idx], self.gt_qs[idx])
 
 
 # ============================================================
 # Test
 # ============================================================
 if __name__ == "__main__":
-    print(f"IMU  Mean: {IMU_MEAN}")
-    print(f"IMU  Std:  {IMU_STD}")
-    print(f"Trans Mean: {TRANS_MEAN}")
-    print(f"Trans Std:  {TRANS_STD}")
+    print(f"IMU Mean: {IMU_MEAN}")
+    print(f"IMU Std:  {IMU_STD}")
 
-    print("\nSample label (normalized):")
-    rows = load_split_csv("train")
-    label = get_label(rows[0])
-    print(f"  {label}")
-    print(f"  trans (normalized): {label[:3]}")
-    print(f"  quat: {label[3:]}")
+    print("\nVision dataset (7D label):")
+    ds = VisionOnlyDataset("train")
+    img, label = ds[0]
+    print(f"  img: {img.shape}, label: {label.shape} (should be 7)")
 
-    print(f"\nUnnormalized back:")
-    t_unnorm = unnormalize_translation(label[:3].reshape(1, -1))
-    print(f"  trans (meters): {t_unnorm}")
+    print("\nIMU dataset (3D label + gyro_quat):")
+    ds = IMUOnlyDataset("train")
+    imu, label, gyro_q, gt_q = ds[0]
+    print(f"  imu: {imu.shape}, label: {label.shape} (should be 3)")
+    print(f"  gyro_q: {gyro_q}, gt_q: {gt_q}")
+
+    print("\nVI dataset (3D label + gyro_quat):")
+    ds = VisualInertialDataset("train")
+    img, imu, label, gyro_q, gt_q = ds[0]
+    print(f"  img: {img.shape}, imu: {imu.shape}, label: {label.shape} (should be 3)")
+    print(f"  gyro_q: {gyro_q}")
 
     print("\nAll tests passed!")

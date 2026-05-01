@@ -1,14 +1,11 @@
 """
-test.py
--------
-Evaluate trained models on the test set.
-Each run saves to a timestamped folder so previous results are preserved.
+test.py — Precomputed rotation version
+----------------------------------------
+Vision:  network predicts 7D → dead-reckon with predicted rotation
+IMU/VI:  network predicts 3D translation → dead-reckon with gyro rotation
 
-Usage:
-    python test.py --mode vision
-    python test.py --mode imu
-    python test.py --mode visual_inertial
-    python test.py --all
+This eliminates rotation prediction error for IMU and VI models.
+The only source of trajectory error is translation prediction accuracy.
 """
 
 import os
@@ -22,9 +19,11 @@ from torch.utils.data import DataLoader
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
 
 from networks import VisionNet, IMUNet, VisualInertialNet
-from dataloaders import VisionOnlyDataset, IMUOnlyDataset, VisualInertialDataset, unnormalize_translation
+from dataloaders import (VisionOnlyDataset, IMUOnlyDataset, VisualInertialDataset,
+                         load_split_csv)
 
 PROJECT_ROOT = "/home/yami/Downloads/Group9_p4"
 MODELS_DIR = os.path.join(PROJECT_ROOT, "Code", "Phase2", "models")
@@ -34,64 +33,47 @@ DATASETS_DIR = os.path.join(PROJECT_ROOT, "Code", "Phase2", "datasets")
 
 def normalize_quaternion(q):
     n = np.linalg.norm(q)
-    if n < 1e-10:
-        return np.array([0.0, 0.0, 0.0, 1.0])
-    return q / n
+    return q / n if n > 1e-10 else np.array([0.0, 0.0, 0.0, 1.0])
+
+
+def canonical_quaternion(q):
+    q = normalize_quaternion(q)
+    if q[3] < 0:
+        q = -q
+    return q
 
 
 def quat_to_rotmat(q):
-    qx, qy, qz, qw = normalize_quaternion(q)
-    R = np.array([
+    qx, qy, qz, qw = canonical_quaternion(q)
+    return np.array([
         [1 - 2*(qy**2 + qz**2),   2*(qx*qy - qz*qw),   2*(qx*qz + qy*qw)],
         [2*(qx*qy + qz*qw),   1 - 2*(qx**2 + qz**2),   2*(qy*qz - qx*qw)],
-        [2*(qx*qz - qy*qw),   2*(qy*qz + qx*qw),   1 - 2*(qx**2 + qy**2)]
+        [2*(qx*qz - qy*qw),   2*(qy*qz + qx*qw),   1 - 2*(qx**2 + qy**2)],
     ])
-    return R
 
 
-def rotmat_to_quat(R):
-    trace = np.trace(R)
-    if trace > 0:
-        s = np.sqrt(trace + 1.0) * 2.0
-        qw = 0.25 * s
-        qx = (R[2, 1] - R[1, 2]) / s
-        qy = (R[0, 2] - R[2, 0]) / s
-        qz = (R[1, 0] - R[0, 1]) / s
-    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
-        s = np.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2.0
-        qw = (R[2, 1] - R[1, 2]) / s
-        qx = 0.25 * s
-        qy = (R[0, 1] + R[1, 0]) / s
-        qz = (R[0, 2] + R[2, 0]) / s
-    elif R[1, 1] > R[2, 2]:
-        s = np.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2.0
-        qw = (R[0, 2] - R[2, 0]) / s
-        qx = (R[0, 1] + R[1, 0]) / s
-        qy = 0.25 * s
-        qz = (R[1, 2] + R[2, 1]) / s
-    else:
-        s = np.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2.0
-        qw = (R[1, 0] - R[0, 1]) / s
-        qx = (R[0, 2] + R[2, 0]) / s
-        qy = (R[1, 2] + R[2, 1]) / s
-        qz = 0.25 * s
-    q = np.array([qx, qy, qz, qw])
-    return q / np.linalg.norm(q)
+def dead_reckon(pred_translations, rotations, gt_poses_csv):
+    """
+    Dead-reckon using predicted translations and given rotations.
 
+    For vision: rotations come from network predictions
+    For IMU/VI: rotations come from precomputed gyro integration
 
-def dead_reckon(pred_rel_poses, gt_poses_csv):
+    pred_translations: (N, 3) array of [tx, ty, tz]
+    rotations: (N, 4) array of [qx, qy, qz, qw]
+    """
     gt_all = []
-    with open(gt_poses_csv, "r") as f:
+    with open(gt_poses_csv) as f:
         reader = csv.DictReader(f)
         for row in reader:
             gt_all.append({
                 "position": np.array([float(row["px"]), float(row["py"]), float(row["pz"])]),
                 "quaternion": np.array([float(row["qx"]), float(row["qy"]),
-                                        float(row["qz"]), float(row["qw"])])
+                                        float(row["qz"]), float(row["qw"])]),
             })
 
     frame_step = 10
-    num_frames = len(pred_rel_poses) + 1
+    num_frames = len(pred_translations) + 1
     gt_positions = []
     for k in range(num_frames):
         idx = k * frame_step
@@ -101,12 +83,11 @@ def dead_reckon(pred_rel_poses, gt_poses_csv):
 
     pred_positions = [gt_positions[0].copy()]
     current_pos = gt_positions[0].copy()
-    current_q = gt_all[0]["quaternion"].copy()
-    current_R = quat_to_rotmat(current_q)
+    current_R = quat_to_rotmat(gt_all[0]["quaternion"])
 
-    for rel in pred_rel_poses:
-        t_rel = np.array(rel[:3])
-        q_rel = np.array(rel[3:])
+    for i in range(len(pred_translations)):
+        t_rel = pred_translations[i]
+        q_rel = rotations[i]
         R_rel = quat_to_rotmat(q_rel)
 
         t_world = current_R @ t_rel
@@ -118,273 +99,257 @@ def dead_reckon(pred_rel_poses, gt_poses_csv):
     return np.array(pred_positions), gt_positions
 
 
-def compute_ate_rmse(pred_positions, gt_positions):
-    n = min(len(pred_positions), len(gt_positions))
-    errors = np.linalg.norm(pred_positions[:n] - gt_positions[:n], axis=1)
+def compute_ate_rmse(pred_pos, gt_pos):
+    n = min(len(pred_pos), len(gt_pos))
+    errors = np.linalg.norm(pred_pos[:n] - gt_pos[:n], axis=1)
     return np.sqrt(np.mean(errors ** 2)), errors
 
 
 @torch.no_grad()
 def get_predictions(model, loader, device, mode):
     model.eval()
-    all_preds = []
-    all_labels = []
+    all_preds, all_labels = [], []
+    all_gyro_qs, all_gt_qs = [], []
 
     for batch in loader:
         if mode == "vision":
             x, label = batch
-            x = x.to(device)
-            pred = model(x)
+            pred = model(x.to(device))
+            all_preds.append(pred.cpu().numpy())
+            all_labels.append(label.numpy())
         elif mode == "imu":
-            x, label = batch
-            x = x.to(device)
-            pred = model(x)
+            x, label, gyro_q, gt_q = batch
+            pred = model(x.to(device))
+            all_preds.append(pred.cpu().numpy())
+            all_labels.append(label.numpy())
+            all_gyro_qs.append(gyro_q.numpy())
+            all_gt_qs.append(gt_q.numpy())
         elif mode == "visual_inertial":
-            img, imu, label = batch
-            img = img.to(device)
-            imu = imu.to(device)
-            pred = model(img, imu)
+            img, imu, label, gyro_q, gt_q = batch
+            pred = model(img.to(device), imu.to(device), gyro_q.to(device))
+            all_preds.append(pred.cpu().numpy())
+            all_labels.append(label.numpy())
+            all_gyro_qs.append(gyro_q.numpy())
+            all_gt_qs.append(gt_q.numpy())
 
-        all_preds.append(pred.cpu().numpy())
-        all_labels.append(label.numpy())
+    result = {
+        "preds": np.concatenate(all_preds),
+        "labels": np.concatenate(all_labels),
+    }
+    if all_gyro_qs:
+        result["gyro_qs"] = np.concatenate(all_gyro_qs)
+        result["gt_qs"] = np.concatenate(all_gt_qs)
+    return result
 
-    return np.concatenate(all_preds), np.concatenate(all_labels)
+
+# ============================================================
+# Plotting (same as before)
+# ============================================================
+
+GT_COLOR = "#2563EB"
+PRED_COLOR = "#DC2626"
+START_COLOR = "#16A34A"
+END_COLOR = "#7C3AED"
 
 
 def plot_trajectory(pred_pos, gt_pos, title, save_path):
-    fig = plt.figure(figsize=(20, 6))
+    fig = plt.figure(figsize=(22, 7), facecolor='white')
+    fig.suptitle(title, fontsize=14, fontweight='bold', y=1.01)
 
-    # Top view (X-Y)
     ax1 = fig.add_subplot(1, 3, 1)
-    ax1.plot(gt_pos[:, 0], gt_pos[:, 1], 'b-', linewidth=2, label='Ground Truth')
-    ax1.plot(pred_pos[:, 0], pred_pos[:, 1], 'r--', linewidth=1.5, label='Predicted')
-    ax1.plot(gt_pos[0, 0], gt_pos[0, 1], 'go', markersize=10, label='Start')
-    ax1.plot(gt_pos[-1, 0], gt_pos[-1, 1], 'ks', markersize=8, label='End')
-    ax1.set_xlabel('X (m)')
-    ax1.set_ylabel('Y (m)')
-    ax1.set_title('Top View (X-Y)')
-    ax1.legend(fontsize=8)
-    ax1.set_aspect('equal')
-    ax1.grid(True, alpha=0.3)
+    ax1.plot(gt_pos[:, 0], gt_pos[:, 1], color=GT_COLOR, linewidth=2.0, label='Ground Truth')
+    ax1.plot(pred_pos[:, 0], pred_pos[:, 1], color=PRED_COLOR, linewidth=1.5, linestyle='--', label='Predicted')
+    ax1.plot(gt_pos[0, 0], gt_pos[0, 1], 'o', color=START_COLOR, markersize=10, label='Start')
+    ax1.plot(gt_pos[-1, 0], gt_pos[-1, 1], 's', color=END_COLOR, markersize=8, label='End')
+    ax1.set_xlabel('X (m)'); ax1.set_ylabel('Y (m)')
+    ax1.set_title('Top view (X–Y)', fontweight='bold')
+    ax1.legend(fontsize=9); ax1.set_aspect('equal'); ax1.grid(True, alpha=0.2)
 
-    # Side view (X-Z)
     ax2 = fig.add_subplot(1, 3, 2)
-    ax2.plot(gt_pos[:, 0], gt_pos[:, 2], 'b-', linewidth=2, label='Ground Truth')
-    ax2.plot(pred_pos[:, 0], pred_pos[:, 2], 'r--', linewidth=1.5, label='Predicted')
-    ax2.set_xlabel('X (m)')
-    ax2.set_ylabel('Z (m)')
-    ax2.set_title('Side View (X-Z)')
-    ax2.legend(fontsize=8)
-    ax2.grid(True, alpha=0.3)
+    ax2.plot(gt_pos[:, 0], gt_pos[:, 2], color=GT_COLOR, linewidth=2.0, label='GT')
+    ax2.plot(pred_pos[:, 0], pred_pos[:, 2], color=PRED_COLOR, linewidth=1.5, linestyle='--', label='Pred')
+    ax2.set_xlabel('X (m)'); ax2.set_ylabel('Z (m)')
+    ax2.set_title('Side view (X–Z)', fontweight='bold')
+    ax2.legend(fontsize=9); ax2.grid(True, alpha=0.2)
 
-    # 3D
     ax3 = fig.add_subplot(1, 3, 3, projection='3d')
-    ax3.plot(gt_pos[:, 0], gt_pos[:, 1], gt_pos[:, 2], 'b-', linewidth=2, label='GT')
-    ax3.plot(pred_pos[:, 0], pred_pos[:, 1], pred_pos[:, 2], 'r--', linewidth=1.5, label='Pred')
-    ax3.set_xlabel('X')
-    ax3.set_ylabel('Y')
-    ax3.set_zlabel('Z')
-    ax3.set_title('3D View')
-    ax3.legend(fontsize=8)
+    ax3.plot(gt_pos[:, 0], gt_pos[:, 1], gt_pos[:, 2], color=GT_COLOR, linewidth=2.0, label='GT')
+    ax3.plot(pred_pos[:, 0], pred_pos[:, 1], pred_pos[:, 2], color=PRED_COLOR, linewidth=1.5, linestyle='--', label='Pred')
+    ax3.set_xlabel('X'); ax3.set_ylabel('Y'); ax3.set_zlabel('Z')
+    ax3.set_title('3D view', fontweight='bold'); ax3.legend(fontsize=9)
 
-    plt.suptitle(title, fontsize=14, fontweight='bold')
     plt.tight_layout()
     plt.savefig(save_path, dpi=150, bbox_inches='tight')
     plt.close()
 
 
-def plot_error_over_time(ate_errors, title, save_path):
-    """Plot how ATE grows over time (shows drift behavior)."""
-    fig, ax = plt.subplots(figsize=(10, 4))
-    ax.plot(ate_errors, 'r-', linewidth=1.5)
-    ax.set_xlabel('Frame')
-    ax.set_ylabel('Position Error (m)')
-    ax.set_title(title)
-    ax.grid(True, alpha=0.3)
+def plot_error_drift(errors, title, save_path):
+    fig, ax = plt.subplots(figsize=(10, 4), facecolor='white')
+    ax.fill_between(range(len(errors)), errors, alpha=0.15, color=PRED_COLOR)
+    ax.plot(errors, color=PRED_COLOR, linewidth=1.5)
+    ax.axhline(np.mean(errors), color='gray', linestyle='--', label=f'Mean {np.mean(errors):.3f}m')
+    ax.set_xlabel('Frame'); ax.set_ylabel('ATE (m)')
+    ax.set_title(title, fontweight='bold')
+    ax.legend(); ax.grid(True, alpha=0.2)
     plt.tight_layout()
     plt.savefig(save_path, dpi=150, bbox_inches='tight')
     plt.close()
 
 
-def evaluate_mode(mode, device, run_dir):
+# ============================================================
+# Evaluation
+# ============================================================
+
+def evaluate_mode(mode, device, run_dir, split="test"):
     print(f"\n{'='*60}")
-    print(f"  Evaluating: {mode}")
+    print(f"  Evaluating: {mode} on {split.upper()}")
     print(f"{'='*60}")
 
     model_path = os.path.join(MODELS_DIR, f"{mode}_best.pth")
     if not os.path.exists(model_path):
         print(f"  ERROR: Model not found: {model_path}")
-        return None
+        return None, {}
 
     if mode == "vision":
         model = VisionNet().to(device)
-        test_ds = VisionOnlyDataset("test")
+        ds = VisionOnlyDataset(split)
     elif mode == "imu":
         model = IMUNet().to(device)
-        test_ds = IMUOnlyDataset("test")
+        ds = IMUOnlyDataset(split)
     elif mode == "visual_inertial":
         model = VisualInertialNet().to(device)
-        test_ds = VisualInertialDataset("test")
+        ds = VisualInertialDataset(split)
 
-    checkpoint = torch.load(model_path, map_location=device, weights_only=False)
-    model.load_state_dict(checkpoint['model_state_dict'])
-    print(f"  Loaded model from epoch {checkpoint['epoch']}")
+    ckpt = torch.load(model_path, map_location=device, weights_only=False)
+    model.load_state_dict(ckpt['model_state_dict'])
+    print(f"  Loaded from epoch {ckpt['epoch']}")
 
-    test_loader = DataLoader(test_ds, batch_size=64, shuffle=False, num_workers=2)
-    print(f"  Test samples: {len(test_ds)}")
+    loader = DataLoader(ds, batch_size=64, shuffle=False, num_workers=2)
+    result = get_predictions(model, loader, device, mode)
 
-    # Get predictions
-    preds, labels = get_predictions(model, test_loader, device, mode)
+    preds = result["preds"]      # (N, 7) for vision, (N, 3) for IMU/VI
+    labels = result["labels"]    # (N, 7) for vision, (N, 3) for IMU/VI
 
-    # Unnormalize translation predictions and labels back to meters
-    preds[:, :3] = unnormalize_translation(preds[:, :3])
-    labels[:, :3] = unnormalize_translation(labels[:, :3])
+    # Translation error
+    if mode == "vision":
+        t_preds = preds[:, :3]
+        t_labels = labels[:, :3]
+    else:
+        t_preds = preds
+        t_labels = labels
 
-    # Per-sample errors
-    trans_errors = np.linalg.norm(preds[:, :3] - labels[:, :3], axis=1)
+    trans_errors = np.linalg.norm(t_preds - t_labels, axis=1)
+    print(f"\n  Per-sample translation RMSE: {np.sqrt(np.mean(trans_errors**2)):.6f} m")
 
-    # Rotation error: geodesic angular distance (handles q/-q ambiguity)
-    q_pred = preds[:, 3:]
-    q_gt = labels[:, 3:]
-    q_pred_norm = q_pred / (np.linalg.norm(q_pred, axis=1, keepdims=True) + 1e-8)
-    q_gt_norm = q_gt / (np.linalg.norm(q_gt, axis=1, keepdims=True) + 1e-8)
-    dot = np.abs(np.sum(q_pred_norm * q_gt_norm, axis=1))
-    dot = np.clip(dot, 0.0, 1.0)
-    rot_errors_deg = 2.0 * np.arccos(dot) * 180.0 / np.pi
+    # Per-scene evaluation
+    samples = ds.samples
+    scenes = list(dict.fromkeys(s["scene"] for s in samples))
+    print(f"  Scenes: {scenes}")
 
-    print(f"\n  Per-sample errors:")
-    print(f"    Translation RMSE: {np.sqrt(np.mean(trans_errors**2)):.6f} m")
-    print(f"    Translation Mean: {np.mean(trans_errors):.6f} m")
-    print(f"    Rotation Mean:    {np.mean(rot_errors_deg):.4f} deg")
-    print(f"    Rotation Max:     {np.max(rot_errors_deg):.4f} deg")
-
-    # Find all test scenes
-    test_samples = test_ds.samples
-    test_scenes = []
-    seen = set()
-    for s in test_samples:
-        if s["scene"] not in seen:
-            test_scenes.append(s["scene"])
-            seen.add(s["scene"])
-
-    print(f"  Test scenes: {test_scenes}")
-
-    # Evaluate per scene
-    all_results = {}
+    scene_results = {}
     offset = 0
 
-    for scene in test_scenes:
-        # Count samples for this scene
-        scene_count = sum(1 for s in test_samples if s["scene"] == scene)
-        scene_preds = preds[offset:offset + scene_count]
-        offset += scene_count
+    for scene in scenes:
+        scene_count = sum(1 for s in samples if s["scene"] == scene)
 
-        gt_poses_csv = os.path.join(DATASETS_DIR, scene, "poses.csv")
-        pred_pos, gt_pos = dead_reckon(scene_preds.tolist(), gt_poses_csv)
+        if mode == "vision":
+            scene_t = preds[offset:offset + scene_count, :3]
+            scene_rot = preds[offset:offset + scene_count, 3:]
+            # Canonicalize vision rotations
+            mask = scene_rot[:, 3] < 0
+            scene_rot[mask] *= -1
+        else:
+            scene_t = preds[offset:offset + scene_count]
+            scene_rot = result["gyro_qs"][offset:offset + scene_count]
+
+        gt_csv = os.path.join(DATASETS_DIR, scene, "poses.csv")
+        pred_pos, gt_pos = dead_reckon(scene_t, scene_rot, gt_csv)
         ate_rmse, ate_errors = compute_ate_rmse(pred_pos, gt_pos)
 
-        scene_trans_errors = np.linalg.norm(scene_preds[:, :3] - labels[offset - scene_count:offset, :3], axis=1)
-
         print(f"\n  Scene: {scene}")
-        print(f"    Samples:     {scene_count}")
-        print(f"    Trans RMSE:  {np.sqrt(np.mean(scene_trans_errors**2)):.6f} m")
-        print(f"    ATE RMSE:    {ate_rmse:.4f} m")
-        print(f"    ATE Max:     {np.max(ate_errors):.4f} m")
+        print(f"    Samples:  {scene_count}")
+        print(f"    ATE RMSE: {ate_rmse:.4f} m")
+        print(f"    ATE Max:  {np.max(ate_errors):.4f} m")
 
-        all_results[scene] = {
-            "ate_rmse": ate_rmse,
-            "ate_max": np.max(ate_errors),
-            "ate_mean": np.mean(ate_errors),
-            "trans_rmse": np.sqrt(np.mean(scene_trans_errors**2)),
-            "samples": scene_count,
-        }
+        scene_results[scene] = {"ate_rmse": ate_rmse, "ate_max": float(np.max(ate_errors))}
 
-        # Plot trajectory for this scene
-        plot_path = os.path.join(run_dir, f"{mode}_{scene}_trajectory.png")
-        plot_trajectory(pred_pos, gt_pos, f"{mode} — {scene}", plot_path)
-        print(f"    Plot saved: {plot_path}")
+        # Include split name in filenames so train/val/test don't overwrite each other
+        prefix = f"{split}_{mode}" if split != "test" else mode
 
-        # Plot error over time
-        err_path = os.path.join(run_dir, f"{mode}_{scene}_error_drift.png")
-        plot_error_over_time(ate_errors, f"{mode} — {scene} — ATE Drift", err_path)
+        plot_trajectory(pred_pos, gt_pos,
+                        f"{mode.replace('_',' ').title()} — {scene} ({split})",
+                        os.path.join(run_dir, f"{prefix}_{scene}_trajectory.png"))
+        plot_error_drift(ate_errors,
+                         f"{mode.replace('_',' ').title()} — {scene} — ATE Drift ({split})",
+                         os.path.join(run_dir, f"{prefix}_{scene}_error_drift.png"))
 
-    # Overall ATE across all test scenes
-    overall_ate = np.mean([r["ate_rmse"] for r in all_results.values()])
+        offset += scene_count
+
+    overall_ate = np.mean([r["ate_rmse"] for r in scene_results.values()])
+    print(f"\n  Overall ATE ({split}): {overall_ate:.4f} m")
 
     # Save results CSV
-    results_path = os.path.join(run_dir, f"{mode}_results.csv")
-    with open(results_path, "w", newline="") as f:
+    csv_path = os.path.join(run_dir, f"{prefix}_results.csv")
+    with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["scene", "samples", "trans_rmse", "ate_rmse", "ate_max", "ate_mean"])
-        for scene, r in all_results.items():
-            writer.writerow([scene, r["samples"], f"{r['trans_rmse']:.6f}",
-                           f"{r['ate_rmse']:.6f}", f"{r['ate_max']:.6f}", f"{r['ate_mean']:.6f}"])
-        writer.writerow(["OVERALL", "", "", f"{overall_ate:.6f}", "", ""])
-    print(f"\n  Results saved: {results_path}")
+        writer.writerow(["scene", "ate_rmse", "ate_max"])
+        for sc, r in scene_results.items():
+            writer.writerow([sc, f"{r['ate_rmse']:.6f}", f"{r['ate_max']:.6f}"])
+        writer.writerow(["OVERALL", f"{overall_ate:.6f}", ""])
+    print(f"  Results saved: {csv_path}")
 
-    return overall_ate
+    return overall_ate, scene_results
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", type=str, default=None,
-                        choices=["vision", "imu", "visual_inertial"])
+    parser.add_argument("--mode", default=None, choices=["vision", "imu", "visual_inertial"])
     parser.add_argument("--all", action="store_true")
+    parser.add_argument("--splits", nargs="+", default=["test"],
+                        choices=["train", "val", "test"],
+                        help="Which splits to evaluate (default: test only)")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device}")
-
-    # Create timestamped run directory
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir = os.path.join(EVAL_DIR, f"run_{timestamp}")
     os.makedirs(run_dir, exist_ok=True)
-    print(f"Results dir: {run_dir}")
+    print(f"Device: {device}\nResults: {run_dir}")
 
-    if args.all:
-        results = {}
-        for mode in ["vision", "imu", "visual_inertial"]:
-            ate = evaluate_mode(mode, device, run_dir)
-            if ate is not None:
-                results[mode] = ate
-
-        if results:
-            # Comparison summary
-            print(f"\n{'='*60}")
-            print(f"  COMPARISON SUMMARY")
-            print(f"{'='*60}")
-            for mode, ate in results.items():
-                print(f"  {mode:>20s}:  ATE RMSE = {ate:.4f} m")
-
-            # Save comparison
-            comp_path = os.path.join(run_dir, "comparison.csv")
-            with open(comp_path, "w", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(["mode", "overall_ate_rmse"])
-                for mode, ate in results.items():
-                    writer.writerow([mode, f"{ate:.6f}"])
-            print(f"\n  Comparison saved: {comp_path}")
-
-            # Comparison bar chart
-            fig, ax = plt.subplots(figsize=(8, 5))
-            modes = list(results.keys())
-            ates = [results[m] for m in modes]
-            colors = ['#4285f4', '#ea4335', '#34a853']
-            bars = ax.bar(modes, ates, color=colors[:len(modes)], width=0.5)
-            ax.set_ylabel('ATE RMSE (m)')
-            ax.set_title('Model Comparison — ATE RMSE on Test Set')
-            ax.grid(True, alpha=0.3, axis='y')
-            for bar, val in zip(bars, ates):
-                ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.02,
-                       f'{val:.3f}m', ha='center', fontsize=11, fontweight='bold')
-            plt.tight_layout()
-            plt.savefig(os.path.join(run_dir, "comparison_bar.png"), dpi=150, bbox_inches='tight')
-            plt.close()
-
-    elif args.mode:
-        evaluate_mode(args.mode, device, run_dir)
-    else:
+    modes = ["vision", "imu", "visual_inertial"] if args.all else ([args.mode] if args.mode else [])
+    if not modes:
         print("Specify --mode or --all")
+        return
+
+    all_results = {}  # {(mode, split): ate}
+
+    for mode in modes:
+        for split in args.splits:
+            ate, _ = evaluate_mode(mode, device, run_dir, split)
+            if ate is not None:
+                all_results[(mode, split)] = ate
+
+    if all_results:
+        print(f"\n{'='*60}")
+        print(f"  COMPARISON SUMMARY")
+        print(f"{'='*60}")
+
+        # Group by split
+        for split in args.splits:
+            split_results = {m: a for (m, s), a in all_results.items() if s == split}
+            if split_results:
+                print(f"\n  [{split.upper()}]")
+                for m, a in split_results.items():
+                    print(f"    {m:>20s}: {a:.4f} m")
+
+        # Save comparison CSV
+        comp_path = os.path.join(run_dir, "comparison.csv")
+        with open(comp_path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["mode", "split", "ate_rmse"])
+            for (m, s), a in sorted(all_results.items()):
+                writer.writerow([m, s, f"{a:.6f}"])
+        print(f"\n  Comparison saved: {comp_path}")
 
 
 if __name__ == "__main__":
